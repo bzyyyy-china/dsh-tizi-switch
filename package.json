@@ -1,7 +1,7 @@
 {
   "name": "dsh-tizi-switch",
-  "version": "1.2.1",
-  "description": "梯子开关 — 在 DeepSeek Harness 运行中随时切换出网代理，自动探测本机代理端口，不重启、不改系统代理。",
+  "version": "2.0.0",
+  "description": "梯子开关 — 在 DeepSeek Harness 运行中随时切换出网代理，自动探测本机代理端口，感知 TUN 模式自动切换（TUN 开启保持直连、关闭自动恢复代理），支持手动强制覆盖与交还自动，不重启、不改系统代理。",
   "type": "module",
   "license": "MIT",
   "author": {

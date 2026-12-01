@@ -23,6 +23,7 @@
  */
 
 import { connect } from 'node:net'
+import os from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { detectProxyEndpoint, describeProbe, probeEndpoint } from './detect.js'
@@ -87,6 +88,51 @@ function probePort(host, port, timeoutMs) {
 const DEFAULT_PROXY = { host: '127.0.0.1', port: 7897 }
 
 /**
+ * TUN (virtual network interface) detection — purely local, no network I/O.
+ *
+ * When a proxy client runs in TUN mode it captures traffic at the network-layer
+ * via a virtual adapter, so an application-layer HTTP proxy is redundant: DSH
+ * should stay direct and let the adapter route. When TUN is off, DSH needs the
+ * app-layer proxy again. Detection must never touch the network: a probe that
+ * goes through the very route being torn down is what makes a TUN toggle hang
+ * an in-flight request. `os.networkInterfaces()` is a local syscall and cannot
+ * block on routing.
+ *
+ * Two independent signals are used, either one is enough:
+ *   1. A virtual adapter with an address in 198.18.0.0/15 — the default TUN
+ *      subnet of Clash / mihomo / sing-box / FlClash.
+ *   2. A well-known TUN adapter name carrying a usable IPv4 address.
+ *
+ * Real physical adapters (e.g. 192.168.x.x Ethernet) never match either rule.
+ * @returns the active TUN adapter description, or `undefined` when none is up.
+ */
+function detectTun() {
+  let ifaces
+  try {
+    ifaces = os.networkInterfaces()
+  } catch {
+    return undefined
+  }
+  const tunName = /^(flclash|clash|mihomo|singtun|sing-box|tun\d*|meta[\s-]?tunnel|warp)/i
+  for (const [name, addrs] of Object.entries(ifaces)) {
+    if (!Array.isArray(addrs)) continue
+    const ipv4 = addrs.find((a) => a.family === 'IPv4' && !a.internal)
+    if (ipv4 === undefined) continue
+    // Signal 1: default TUN subnet used by Clash-family clients. The range is
+    // 198.18.0.0/15, i.e. 198.18.x.x AND 198.19.x.x — matching only the first
+    // half silently misses clients that pick the upper half.
+    if (/^198\.(18|19)\./.test(ipv4.address)) {
+      return { name, address: ipv4.address }
+    }
+    // Signal 2: known virtual-adapter name.
+    if (tunName.test(name)) {
+      return { name, address: ipv4.address }
+    }
+  }
+  return undefined
+}
+
+/**
  * Minimum gap between two detection passes triggered by a cached miss.
  *
  * A miss means the client was not running when the plugin last looked, and the common case is that
@@ -102,14 +148,27 @@ const DEFAULT_PROXY = { host: '127.0.0.1', port: 7897 }
 const RETRY_COOLDOWN_MS = 1500
 
 /**
- * Hard ceiling on detection passes per process, as a last-resort guard.
+ * After this many consecutive misses, discovery slows down — it does NOT stop.
  *
- * A pass reads the environment, the Windows system proxy, and the fifteen known ports: a handful of
- * loopback connects, not a sweep. The cooldown is what keeps the rate sane for a human; this ceiling
- * only stops a pathological caller (a script invoking the tool in a loop) from running it without
- * limit.
+ * A miss means no proxy answered. Repeated misses are normal: DSH often starts before the proxy
+ * client. Slowing down keeps a scripted caller from sweeping ports continuously, while still
+ * letting a proxy that starts later be found without restarting DSH.
+ *
+ * The earlier designs both got this wrong in the same way. Upstream 1.2.1 used a one-shot allowance
+ * that the first miss consumed. The 2.0 rewrite counted every pass and stopped at ten. Either way a
+ * proxy that appeared after the budget was spent stayed invisible for the rest of the process —
+ * exactly the "DSH started first, client started second" case the plugin exists to serve.
+ *
+ * So the budget now only raises the cooldown. There is no state in which discovery is disabled.
  */
-const MAX_DETECTION_RUNS = 10
+const MISSES_BEFORE_SLOWDOWN = 10
+
+/**
+ * Cooldown used once MISSES_BEFORE_SLOWDOWN is reached. Long enough that a loop cannot hammer
+ * fifteen loopback connects per second, short enough that a person who starts their client and
+ * tries again a moment later is not told to wait.
+ */
+const SLOW_RETRY_COOLDOWN_MS = 60_000
 
 /**
  * Validate and normalise the row's config. Declared here so a deployment can override the proxy
@@ -138,6 +197,15 @@ function readConfig(raw) {
   // How many ports detection reports. The full list belongs in the report the user asks for, not in
   // every switch, so `proxy_status` shows the tail while `proxy_detect` shows everything.
   const reportLimit = Number.isInteger(raw?.reportLimit) && raw.reportLimit > 0 ? raw.reportLimit : 5
+  // Auto-TUN: when a TUN adapter is up, keep DSH on direct connections (the adapter
+  // already routes everything); when it goes away, restore the app-layer proxy.
+  // Enabled by default, opt out with `autoTun: false` in cordis.patch.yml.
+  const autoTun = raw?.autoTun !== false
+  // How often to re-check the TUN adapter while the feature is on. Toggling TUN is
+  // rare, so a few seconds is plenty; 0 disables the watcher (check only on switch).
+  const tunWatchMs = Number.isInteger(raw?.tunWatchMs) && raw.tunWatchMs >= 0
+    ? raw.tunWatchMs
+    : 3000
   // Escape hatch used by the test suite to isolate detection from the machine's own proxy, so a case
   // that needs "nothing is running" can actually have that. It is not documented for users: the
   // supported way to pin an address is `port`, and the supported way to widen the search is
@@ -145,7 +213,7 @@ function readConfig(raw) {
   const detectOptions = raw?.detectOptions !== null && typeof raw?.detectOptions === 'object'
     ? raw.detectOptions
     : undefined
-  return { host, port, probeTimeoutMs, healthCheckMs, scanListeningPorts, reportLimit, detectOptions }
+  return { host, port, probeTimeoutMs, healthCheckMs, scanListeningPorts, reportLimit, autoTun, tunWatchMs, detectOptions }
 }
 
 /**
@@ -186,6 +254,25 @@ export async function apply(ctx, rawConfig) {
   // unloading the plugin also stops the timer.
   let healthTimer
 
+  // Auto-TUN state. `tunTimer` polls the (local-only) adapter state; `tunState` remembers what the
+  // reconciler last decided, for the status report.
+  let tunTimer
+  let tunState = { active: false, name: undefined, action: '未启用自动 TUN' }
+
+  // A manual override that outranks automatic TUN reconciliation, so a person who explicitly asks
+  // for a routing decision keeps it instead of watching the watcher undo it a second later:
+  //   `undefined` — automatic: follow the TUN adapter.
+  //   `'on'`      — forced proxy: keep the app-layer proxy installed even while TUN is up. This is
+  //                 legitimate, not a mistake: TUN and an app-layer proxy *can* coexist, and
+  //                 forcing the proxy is how a person checks which path a request actually takes.
+  //   `'off'`     — forced direct: never install the proxy, even when TUN goes away.
+  // `proxy_on` and `proxy_off` set it; any call that returns control to automatic clears it.
+  let manualOverride
+  // Re-entrancy guard. `reconcileTun` awaits endpoint discovery, which can outlast the poll
+  // interval; without this two overlapping runs could both see `active === undefined` and install
+  // two proxies, leaking the first disposer.
+  let reconciling = false
+
   // Where detection last found the proxy, so the report can say whether the address was configured,
   // discovered, or is simply the built-in default.
   let resolvedBy = config.port === undefined ? '未探测（自动检测）' : '配置指定'
@@ -206,6 +293,9 @@ export async function apply(ctx, rawConfig) {
   // How many times detection has run in this process, exposed in the report so a user can confirm the
   // plugin probes at load rather than on every switch.
   let detectionRuns = 0
+  // Consecutive detection misses. Reset by any successful detection; raises the cooldown once
+  // MISSES_BEFORE_SLOWDOWN is reached, but never disables discovery.
+  let consecutiveMisses = 0
   // Whether the one allowed scan pass has been spent. Exposed in the report for the same reason: a
   // user worried about antivirus flags can see it is used at most once.
   let scanUsed = false
@@ -232,9 +322,117 @@ export async function apply(ctx, rawConfig) {
 
   // Unloading the plugin must not leave a proxy installed behind a disposed registration, nor a
   // timer probing a port nobody asked about any more.
-  ctx.effect(() => () => { release() })
+  ctx.effect(() => () => {
+    if (tunTimer !== undefined) { clearInterval(tunTimer); tunTimer = undefined }
+    release()
+  })
 
   const proxyUrlFor = (endpoint) => `http://${endpoint.host}:${endpoint.port}`
+
+  /**
+   * Install the app-layer proxy without going through the user-facing proxy_on tool, so the
+   * auto-TUN reconciler can restore the proxy silently. Shares the exact same installation path.
+   */
+  const installProxy = async (endpoint) => {
+    effective = endpoint
+    const proxyUrl = proxyUrlFor(endpoint)
+    const proxyPackage = await importInstalled('@deepseek-ai/dsh-http-proxy', 'lib/index.js')
+    const env = {
+      get: (key) => {
+        if (key === 'http_proxy' || key === 'HTTP_PROXY') return { value: proxyUrl }
+        if (key === 'https_proxy' || key === 'HTTPS_PROXY') return { value: proxyUrl }
+        return undefined
+      },
+    }
+    const dispose = await proxyPackage.installProxyFromEnvironment(env, () => {})
+    active = { proxyUrl, dispose }
+    startHealthCheck()
+    return proxyUrl
+  }
+
+  /**
+   * The auto-TUN reconciler. This is the heart of the feature:
+   *   - TUN adapter UP   → the network layer already routes everything; keep DSH on direct
+   *     connections by releasing any installed app-layer proxy. This avoids a redundant double
+   *     proxy and, critically, avoids DSH hanging when the user toggles TUN (a proxy pointed at a
+   *     route that just disappeared is exactly what stalls in-flight requests).
+   *   - TUN adapter DOWN → restore the app-layer proxy so DSH can still reach the internet.
+   *
+   * Detection is purely local (os.networkInterfaces) and never touches the network, so this
+   * reconciler can never itself hang on a route change.
+   *
+   * A manual override outranks this reconciler entirely (see `manualOverride`). That is what keeps
+   * an explicit `proxy_on` alive while TUN is up instead of being undone on the next tick, and what
+   * makes `proxy_off` stick when TUN is down.
+   *
+   * @param force - skip the change-detection guard (used at load time).
+   */
+  const reconcileTun = async (force = false) => {
+    if (!config.autoTun) return
+    if (reconciling) return
+    reconciling = true
+    try {
+      await reconcileTunInner(force)
+    } finally {
+      reconciling = false
+    }
+  }
+
+  const reconcileTunInner = async (force = false) => {
+    if (!config.autoTun) return
+    // Honour a manual override without touching an installed proxy: the person asked for this
+    // routing, and overriding it is exactly the bug this branch exists to prevent.
+    if (manualOverride !== undefined) {
+      const tun = detectTun()
+      const tunLabel = tun === undefined ? 'TUN 未开启' : `TUN 开启（${tun.name}）`
+      tunState = manualOverride === 'on'
+        ? { active: tun !== undefined, name: tun?.name, action: `手动强制代理，不受 ${tunLabel} 影响` }
+        : { active: tun !== undefined, name: tun?.name, action: `手动强制直连，不受 ${tunLabel} 影响` }
+      return
+    }
+    const tun = detectTun()
+    const up = tun !== undefined
+    const wasUp = tunState.active
+
+    if (up) {
+      // Only act on the transition into TUN. Staying in TUN mode changes nothing.
+      if (!force && wasUp) return
+      // TUN is handling routing — release the app-layer proxy if one is installed.
+      if (active !== undefined) release()
+      tunState = { active: true, name: tun.name, action: 'TUN 生效，保持直连（已释放应用层代理）' }
+      return
+    }
+
+    // A proxy is already installed and TUN is still off: nothing to do. This is the steady state
+    // that makes the watcher cheap — a tick that finds the expected world returns immediately.
+    if (active !== undefined) {
+      if (!force && !wasUp) return
+      tunState = { active: false, name: undefined, action: `TUN 已关闭，代理 ${active.proxyUrl} 仍在运行` }
+      return
+    }
+
+    // No proxy installed and TUN is off. This covers three cases, and all three must reach
+    // `resolveEndpoint` rather than returning early on "no state change":
+    //   1. the transition out of TUN;
+    //   2. load time with TUN never enabled;
+    //   3. the proxy client started AFTER DSH — the common one. `resolveEndpoint` is cheap here
+    //      because it re-probes only a cached port and honours its own cooldown, so retrying each
+    //      tick does not turn into a port scan.
+    const { endpoint } = await resolveEndpoint()
+    if (endpoint === undefined) {
+      if (force || wasUp || tunState.action !== 'TUN 已关闭，但未探测到可用 HTTP 代理，保持直连') {
+        tunState = { active: false, name: undefined, action: 'TUN 已关闭，但未探测到可用 HTTP 代理，保持直连' }
+      }
+      return
+    }
+    try {
+      const url = await installProxy(endpoint)
+      resolvedBy = config.port !== undefined ? '配置指定' : `自动探测（${endpoint.source ?? '探测'}，随 TUN 自动恢复）`
+      tunState = { active: false, name: undefined, action: `TUN 已关闭，已自动恢复代理 ${url}` }
+    } catch {
+      tunState = { active: false, name: undefined, action: 'TUN 已关闭，代理安装失败，保持直连' }
+    }
+  }
 
   // One probe shared by every tool, so status and switching never disagree about the port.
   const reachable = () => (effective === undefined
@@ -258,7 +456,7 @@ export async function apply(ctx, rawConfig) {
    * outbound request into `ECONNREFUSED` — the failure this plugin exists to prevent.
    * @returns the endpoint to use, the verdict on a configured port, and the detection result.
    */
-  const resolveEndpoint = async () => {
+  const resolveEndpoint = async ({ refreshOnMiss = false } = {}) => {
     if (config.port !== undefined) {
       if (configuredVerdict === undefined) {
         configuredVerdict = await probeEndpoint(config.host, config.port, config.probeTimeoutMs)
@@ -295,10 +493,17 @@ export async function apply(ctx, rawConfig) {
     // Is the cached answer still true? A cached endpoint that no longer answers must not be installed.
     const cachedStale = detected !== undefined && detected.endpoint !== undefined
       && !await probePort(detected.endpoint.host, detected.endpoint.port, config.probeTimeoutMs)
-    const budgetLeft = detectionRuns < MAX_DETECTION_RUNS
-    const cooled = Date.now() - lastDetectionAt >= RETRY_COOLDOWN_MS
+    // The budget counts only CONSECUTIVE misses. A success resets it, so a machine that ever sees a
+    // working proxy never runs out of permission to look for one.
+    // Discovery is never disabled: repeated misses only lengthen the cooldown. This is what makes
+    // "start the client after DSH" work no matter how long DSH has been running without a proxy.
+    const cooldownMs = consecutiveMisses >= MISSES_BEFORE_SLOWDOWN ? SLOW_RETRY_COOLDOWN_MS : RETRY_COOLDOWN_MS
+    const cooled = Date.now() - lastDetectionAt >= cooldownMs
     const wantsDetect = detected === undefined || cachedStale || detected.endpoint === undefined
-    const mayRetry = budgetLeft && cooled && wantsDetect
+    // `refreshOnMiss` lets `proxy_detect` retry a cached miss immediately — a person running it is
+    // explicitly asking "is there one now?". The slowdown cooldown still applies to automatic
+    // callers, so this cannot be turned into a port scan by an agent in a loop.
+    const mayRetry = wantsDetect && (cooled || (refreshOnMiss && detected?.endpoint === undefined))
     if (detected !== undefined && !mayRetry) {
       return { endpoint: detected.endpoint, configuredProbe: undefined, detection: detected }
     }
@@ -321,6 +526,9 @@ export async function apply(ctx, rawConfig) {
     } finally {
       detecting = undefined
     }
+    // A miss increments the consecutive counter; a hit clears it, so a machine that has a working
+    // proxy can always detect it again later.
+    consecutiveMisses = detected.endpoint === undefined ? consecutiveMisses + 1 : 0
     return { endpoint: detected.endpoint, configuredProbe: undefined, detection: detected }
   }
 
@@ -334,6 +542,10 @@ export async function apply(ctx, rawConfig) {
    */
   const startHealthCheck = () => {
     if (healthTimer !== undefined) return
+    // A zero budget means "leave the switch on until the user turns it off". Guard it here: passing
+    // 0 straight to setInterval turns the health check into a busy loop that re-probes the port
+    // hundreds of times a second, which is the opposite of the documented meaning.
+    if (!(config.healthCheckMs > 0)) return
     healthTimer = setInterval(() => {
       if (active === undefined) return
       void reachable().then((up) => {
@@ -369,10 +581,18 @@ export async function apply(ctx, rawConfig) {
         : '自动检测已关闭'
       const detection = config.port === undefined
         ? `自动探测（本次已探测 ${detectionRuns} 次；仅在加载时、端口失效时或客户端稍后启动时探测，`
-          + `两次探测至少间隔 ${Math.round(RETRY_COOLDOWN_MS / 1000)} 秒，`
+          + `正常冷却 ${Math.round(RETRY_COOLDOWN_MS / 1000)} 秒`
+          + `${consecutiveMisses >= MISSES_BEFORE_SLOWDOWN ? `，连续 ${consecutiveMisses} 次未找到已放缓至 ${Math.round(SLOW_RETRY_COOLDOWN_MS / 1000)} 秒（仍会重试）` : ''}，`
           + `${scanUsed ? '已用过一次全端口扫描' : '不做全端口扫描'}）`
         : '已指定端口，不自动探测（调 proxy_detect 可查看本机实际可用端口）'
-      return `当前状态：${state}\n代理地址：${address}\n端口连通性：${reach}\n端口来源：${detection}\n自动检测：${watch}`
+      const tun = detectTun()
+      const tunLine = config.autoTun
+        ? `TUN 状态：${tun !== undefined ? `开启（${tun.name} ${tun.address}）` : '未开启'}\n`
+          + `自动切换：${tunState.action}`
+          + `${manualOverride === undefined ? '' : `（手动覆盖：${manualOverride === 'on' ? '强制代理' : '强制直连'}）`}\n`
+          + `TUN 监听：${config.tunWatchMs > 0 ? `每 ${Math.round(config.tunWatchMs / 100) / 10} 秒检查一次网卡（纯本地，不走网络）` : '已关闭轮询'}`
+        : 'TUN 自动切换：已关闭（cordis.patch.yml 中 autoTun: false）'
+      return `当前状态：${state}\n代理地址：${address}\n端口连通性：${reach}\n端口来源：${detection}\n自动检测：${watch}\n${tunLine}`
     },
   }))
 
@@ -389,7 +609,11 @@ export async function apply(ctx, rawConfig) {
       // Reuses the load-time result through the same path `proxy_on` uses. Probing separately here
       // would make the report disagree with what was actually installed, and would run the scan pass
       // a second time in one process.
-      const { detection } = await resolveEndpoint()
+      // `proxy_detect` is the tool a person runs precisely when they suspect the cached answer is
+      // wrong, so it must not simply parrot a stale miss back at them. `resolveEndpoint` is asked to
+      // re-look when the cache holds no endpoint; its own cooldown and consecutive-miss budget still
+      // govern how often that can actually hit the network.
+      const { detection } = await resolveEndpoint({ refreshOnMiss: true })
       if (detection === undefined) {
         // A pinned port: the discovery result does not exist, so run one scoped to the report.
         const probe = configuredVerdict ?? await probeEndpoint(config.host, config.port, config.probeTimeoutMs)
@@ -423,6 +647,30 @@ export async function apply(ctx, rawConfig) {
   }))
 
   ctx.tools.register(defineTool({
+    name: 'proxy_auto',
+    description:
+      'Return routing control to the automatic TUN reconciler after a manual proxy_on or proxy_off. '
+      + 'Clears the manual override so the plugin follows the TUN adapter again: stays direct while '
+      + 'TUN routes traffic, and restores the proxy when TUN is off. Changes nothing else.',
+    parameters: {},
+    output: textOutput,
+    async execute() {
+      const previous = manualOverride
+      manualOverride = undefined
+      // Re-run one reconcile pass now so the visible state matches the automatic decision
+      // immediately, instead of waiting for the next poll tick.
+      await reconcileTun(true).catch(() => {})
+      const tun = detectTun()
+      const tunLabel = tun === undefined ? '未开启' : `开启（${tun.name} ${tun.address}）`
+      const state = active === undefined ? '直连（未启用代理）' : `已启用代理 ${active.proxyUrl}`
+      const was = previous === undefined
+        ? '本来就是自动模式'
+        : `已从手动${previous === 'on' ? '强制代理' : '强制直连'}恢复为自动`
+      return `${was}。当前按 TUN 状态自动决策：TUN ${tunLabel}，${state}。`
+    },
+  }))
+
+  ctx.tools.register(defineTool({
     name: 'proxy_on',
     description:
       'Route this Harness instance\'s outbound requests through the local proxy, effective '
@@ -432,7 +680,16 @@ export async function apply(ctx, rawConfig) {
     parameters: {},
     output: textOutput,
     async execute() {
-      if (active !== undefined) return `代理已经是启用状态：${active.proxyUrl}`
+      // A manual proxy_on outranks the auto-TUN reconciler from here on, including while TUN is up.
+      // TUN and an app-layer proxy can coexist, and forcing the proxy is a legitimate way to pin
+      // which path requests take, so this must not be silently refused or reverted on the next tick.
+      manualOverride = 'on'
+      const tun = config.autoTun ? detectTun() : undefined
+      if (active !== undefined) {
+        return `代理已经是启用状态：${active.proxyUrl}（已设为手动强制代理`
+          + `${tun === undefined ? '' : `，不受 TUN 开启（${tun.name}）影响`}；`
+          + '调 proxy_off 改为强制直连，调 proxy_auto 交还自动管理）'
+      }
       const { endpoint, configuredProbe, detection } = await resolveEndpoint()
       if (endpoint === undefined) {
         const lines = configuredProbe === undefined
@@ -485,6 +742,8 @@ export async function apply(ctx, rawConfig) {
       startHealthCheck()
       const origin = config.port !== undefined ? '配置指定' : `自动探测，来源：${endpoint.source ?? '探测'}`
       return `已启用代理：${proxyUrl}（${origin}）。从现在起本实例的请求走该代理，无需重启。`
+        + `${tun === undefined ? '' : `已设为手动强制代理，TUN（${tun.name}）开启也保持启用；`}`
+        + '调 proxy_auto 可交还自动管理。'
     },
   }))
 
@@ -496,9 +755,15 @@ export async function apply(ctx, rawConfig) {
     parameters: {},
     output: textOutput,
     async execute() {
-      if (active === undefined) return '代理本来就是关闭状态，当前为直连。'
+      // Honour the user's explicit choice: keep the switch off even when TUN later disappears.
+      manualOverride = 'off'
+      if (active === undefined) {
+        return '代理本来就是关闭状态，当前为直连。'
+          + '（已设为手动强制直连，不受 TUN 状态影响；调 proxy_auto 交还自动管理，或调 proxy_on 强制启用代理。）'
+      }
       release()
       return '已关闭代理，恢复直连，无需重启。'
+        + '（已设为手动强制直连，TUN 关闭后也不会自动恢复代理；调 proxy_auto 交还自动管理。）'
     },
   }))
 
@@ -512,4 +777,18 @@ export async function apply(ctx, rawConfig) {
     resolvedBy = config.port !== undefined ? '配置指定' : `自动探测（${endpoint.source ?? '探测'}）`
     void detection
   }).catch(() => {})
+
+  // Start the auto-TUN watcher. The initial reconcile runs after endpoint discovery so a TUN that is
+  // already up at load is reflected immediately; subsequent changes are caught by the local-only
+  // poll. Both detection and reconciliation never touch the network, so a TUN toggle cannot hang DSH.
+  if (config.autoTun) {
+    // Every call must swallow its own rejection. An unhandled promise rejection terminates the
+    // Node process by default, and this plugin runs inside the DSH host — a throw here would take
+    // the whole Harness down with it, not just the proxy switch.
+    void reconcileTun(true).catch(() => {})
+    if (config.tunWatchMs > 0) {
+      tunTimer = setInterval(() => { void reconcileTun().catch(() => {}) }, config.tunWatchMs)
+      tunTimer.unref?.()
+    }
+  }
 }

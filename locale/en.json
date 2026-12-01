@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Proxy switch",
-    "description": "Routes this instance's outbound requests through a local proxy client when a network is unreachable directly, and stays direct otherwise. Finds the proxy port on its own, so Clash, v2rayN, and sing-box all work without configuration. Takes effect immediately, with no restart and no change to the operating system proxy.",
+    "description": "Routes this instance's outbound requests through a local proxy client when a network is unreachable directly, and stays direct otherwise. Finds the proxy port on its own, so Clash, v2rayN, and sing-box all work without configuration. Takes effect immediately, with no restart and no change to the operating system proxy. Detects TUN mode automatically: stays direct while TUN routes traffic, and restores the proxy when TUN is turned off, avoiding a double proxy and the hang a TUN toggle used to cause.",
     "detail": "docs/DETAIL.md"
   }
 }

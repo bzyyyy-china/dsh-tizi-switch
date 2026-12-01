@@ -1,42 +1,9 @@
-# Dependencies
 node_modules/
-.pnpm-store/
-
-# Build output
-dist/
-build/
-*.tsbuildinfo
-
-# Logs
-*.log
-npm-debug.log*
-pnpm-debug.log*
-logs/
-
-# Editor and OS
-.vscode/
-.idea/
+*.tgz
 .DS_Store
 Thumbs.db
-desktop.ini
 
-# Environment and secrets
-.env
-.env.*
-!.env.example
-*.pem
-*.key
-
-# Package archives
-*.tgz
-*.tar.gz
-
-# Test and coverage
-coverage/
-.nyc_output/
-
-# Temporary
-tmp/
-temp/
+# 本地备份：不属于发布内容
+index.js.original-1.2.1
 *.bak
 *.bak-*

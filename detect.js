@@ -204,22 +204,42 @@ function probeHttp(host, port, timeoutMs) {
 
     socket.on('data', (chunk) => {
       buffer += chunk.toString('latin1')
-      const lineEnd = buffer.indexOf('\r\n')
-      if (lineEnd === -1) {
+      // Wait for the full header block, not just the status line: a 2xx to CONNECT means two very
+      // different things depending on the framing headers that follow it, and the status line alone
+      // cannot tell them apart. (See the tunnel check below.)
+      const headerEnd = buffer.indexOf('\r\n\r\n')
+      if (headerEnd === -1) {
         // Reject an early answer that cannot be the start of a status line, instead of waiting out the
         // timeout against a port that already showed it is not speaking HTTP.
         const prefix = buffer.slice(0, 5)
         if (prefix.length > 0 && !'HTTP/'.startsWith(prefix)) finish(KIND.NOT_PROXY)
         return
       }
-      const match = /^HTTP\/1\.[01] (\d{3})/.exec(buffer.slice(0, lineEnd))
+      const head = buffer.slice(0, headerEnd)
+      const match = /^HTTP\/1\.[01] (\d{3})/.exec(head)
       if (match === null) {
         finish(KIND.NOT_PROXY)
         return
       }
       const status = Number(match[1])
-      if (status >= 200 && status < 300) finish(KIND.HTTP_PROXY, status)
-      else if (status === 407) finish(KIND.HTTP_AUTH, status)
+      if (status >= 200 && status < 300) {
+        // A real HTTP proxy answering CONNECT switches the connection to a raw tunnel: the reply is
+        // just the status line (plus a human-readable reason), with NO response body framing, and the
+        // socket stays open carrying opaque bytes.
+        //
+        // An ordinary HTTP server can still answer 200 — QQ's local service does exactly that,
+        // returning `Content-Length: 168` and `Connection: close`. Accepting that as a proxy points
+        // the process-wide dispatcher at a port that cannot forward anything, turning every outbound
+        // request into a failure. `Content-Length` on a CONNECT reply is therefore decisive evidence
+        // that this is not a tunnel.
+        if (/^content-length\s*:/im.test(head) || /^transfer-encoding\s*:/im.test(head)) {
+          finish(KIND.NOT_PROXY, status)
+          return
+        }
+        finish(KIND.HTTP_PROXY, status)
+        return
+      }
+      if (status === 407) finish(KIND.HTTP_AUTH, status)
       else if (status === 502 || status === 503 || status === 504) finish(KIND.HTTP_PROXY, status)
       else finish(KIND.NOT_PROXY, status)
     })
