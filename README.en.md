@@ -23,7 +23,7 @@ Clash Verge listens on 7897, v2rayN puts its HTTP inbound on 10809, sing-box on 
 2. **The Windows system proxy** — the address your client last published
 3. **Default ports of the common clients** — fifteen of them, from Clash to v2rayA
 
-**Detection runs once, when the plugin loads**, and the answer is cached for the life of the process. Turning the proxy on and off afterwards reuses it and never scans again: sweeping a machine's ports repeatedly is exactly the pattern endpoint security software treats as port scanning, and a proxy switcher has no business looking like that. `proxy_status` reports the total detection count and current cooldown (1.5 s normally, slowing down to 60 s after 10 consecutive misses — still retrying without permanently disabling discovery), so repeatedly pressing "turn on the proxy" cannot turn it into a port sweeper.
+**Detection runs once, when the plugin loads**, and the answer is cached. Turning the proxy on and off afterwards reuses it and does not sweep the machine again: sweeping a machine's ports repeatedly is exactly the pattern endpoint security software treats as port scanning, and a proxy switcher has no business looking like that. Only the two cases below — and a configured fixed port — trigger a re-detection, and none of them scans. Re-detection is paced by a cooldown (1.5 s normally, slowing to 60 s after 10 consecutive misses, still retrying). `proxy_status` reports the total detection count and the current cooldown.
 
 **The result lives in memory only; it never rewrites your configuration.** Saying "turn on the proxy" installs that endpoint directly, so you do not have to fill in a port.
 
