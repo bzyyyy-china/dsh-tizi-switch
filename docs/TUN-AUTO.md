@@ -1,4 +1,4 @@
-# dsh-tizi-switch — TUN 自动切换（1.3.0-autotun）
+# dsh-tizi-switch — TUN 自动切换（2.2.0）
 
 在原有「梯子开关」基础上增加了 **TUN 模式感知与自动切换**。
 
@@ -33,7 +33,7 @@
         port: 7890          # 可选，固定端口；不写则自动探测
 ```
 
-- 手动 `proxy_off` 会设为「手动保持直连」，此后即使 TUN 关闭也不会自动恢复代理；调 `proxy_on` 恢复自动管理。
+- 手动 `proxy_off` 会设为「手动强制直连」，此后即使 TUN 关闭也不会自动恢复代理；手动 `proxy_on` 会设为「手动强制代理」，即使 TUN 开启也保持代理；调 `proxy_auto` 交还自动管理。
 - `proxy_status` 会显示当前 TUN 状态和自动切换的最后动作。
 
 ## 判定规则
@@ -41,6 +41,6 @@
 满足任一条件即认为 TUN 开启：
 
 1. 存在 `198.18.0.0/15` 网段的 IPv4 地址（Clash / mihomo / sing-box / FlClash 的 TUN 默认网段）；
-2. 网卡名匹配 `FlClash|Clash|mihomo|singTun|sing-box|TUN|Meta Tunnel|WARP` 且有非内网 IPv4。
+2. 网卡名匹配 `FlClash|Clash|mihomo|singTun|sing-box|Meta Tunnel|WARP` 且有非回环（`!internal`）IPv4 地址（通用 `tun*` / `utun*` 网卡名仅在同时处于 `198.18.0.0/15` 网段时识别，避免误判 OpenVPN `tun0` 或系统隧道接口）。
 
 真实物理网卡（如 192.168.x.x 以太网）不会命中，因此不会误判。

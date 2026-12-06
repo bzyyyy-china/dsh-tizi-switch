@@ -195,11 +195,11 @@ function probeHttp(host, port, timeoutMs) {
       connected = true
       socket.write(`CONNECT ${PROBE_TARGET} HTTP/1.1\r\nHost: ${PROBE_TARGET}\r\nProxy-Connection: keep-alive\r\n\r\n`)
     })
-    // A server that accepts and then hangs up without replying is the common case for a plain HTTP
-    // service — the DSH Web UI itself does this. Without this listener the probe would wait for a
-    // timeout that a closed socket never produces, leaving the caller's promise unsettled.
+    // A server that accepts and then hangs up without replying (or after a partial reply
+    // without `\r\n\r\n`) is not a proxy. Without settling unconditionally on close, a partial
+    // `HTTP/...` reply followed by EOF would leave the promise unsettled forever.
     socket.once('close', () => {
-      if (buffer === '') finish(connected ? KIND.NOT_PROXY : KIND.CLOSED)
+      finish(connected ? KIND.NOT_PROXY : KIND.CLOSED)
     })
 
     socket.on('data', (chunk) => {
@@ -209,6 +209,10 @@ function probeHttp(host, port, timeoutMs) {
       // cannot tell them apart. (See the tunnel check below.)
       const headerEnd = buffer.indexOf('\r\n\r\n')
       if (headerEnd === -1) {
+        if (buffer.length > 16384) {
+          finish(KIND.NOT_PROXY)
+          return
+        }
         // Reject an early answer that cannot be the start of a status line, instead of waiting out the
         // timeout against a port that already showed it is not speaking HTTP.
         const prefix = buffer.slice(0, 5)
@@ -447,7 +451,10 @@ async function listListeningPorts() {
     const output = await runCommand('netstat', ['-ano', '-p', 'TCP'])
     if (output === undefined) return []
     for (const line of output.split(/\r?\n/)) {
-      const match = /^\s*TCP\s+\S+:(\d+)\s+\S+\s+(?:LISTENING|侦听)/i.exec(line)
+      // Listening TCP sockets on Windows always have Foreign Address `0.0.0.0:0` or `[::]:0`.
+      // Matching Foreign Address rather than the localized State column (`LISTENING` / GBK `侦听`)
+      // avoids codepage decoding issues on non-English Windows.
+      const match = /^\s*TCP\s+\S+:(\d+)\s+(?:0\.0\.0\.0:0|\[::\]:0|\*:0)\s+\S+/i.exec(line)
       if (match === null) continue
       const port = Number(match[1])
       if (port >= PRIVILEGED_PORT_CEILING) ports.add(port)
@@ -455,10 +462,20 @@ async function listListeningPorts() {
     return [...ports].sort((a, b) => a - b)
   }
   // `ss` is the Linux default; `netstat` covers the systems that ship only that.
-  const output = await runCommand('ss', ['-ltn']) ?? await runCommand('netstat', ['-ltn'])
-  if (output === undefined) return []
-  for (const line of output.split('\n')) {
-    const match = /^\s*LISTEN\s+\d+\s+\d+\s+\S*?:(\d+)\s/.exec(line)
+  const ssOutput = await runCommand('ss', ['-ltn'])
+  if (ssOutput !== undefined && ssOutput.trim() !== '') {
+    for (const line of ssOutput.split('\n')) {
+      const match = /^\s*LISTEN\s+\d+\s+\d+\s+\S*?:(\d+)\s/.exec(line)
+      if (match === null) continue
+      const port = Number(match[1])
+      if (port >= PRIVILEGED_PORT_CEILING) ports.add(port)
+    }
+    return [...ports].sort((a, b) => a - b)
+  }
+  const netstatOutput = await runCommand('netstat', ['-ltn'])
+  if (netstatOutput === undefined) return []
+  for (const line of netstatOutput.split('\n')) {
+    const match = /^\s*tcp\d*\s+\d+\s+\d+\s+\S*?:(\d+)\s+\S+\s+LISTEN\b/i.exec(line)
     if (match === null) continue
     const port = Number(match[1])
     if (port >= PRIVILEGED_PORT_CEILING) ports.add(port)

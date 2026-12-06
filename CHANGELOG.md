@@ -1,5 +1,18 @@
 # 更新说明
 
+## 2.2.0 — 2026-12-06
+
+**稳定性与探测可靠性大更新：修复并发竞态、半截响应死锁、大响应体误判与固定端口缓存问题。**
+
+### 修复与改进
+
+1. **半截 HTTP 响应不再导致 `probeHttp` 永久挂起（死锁）**：端口返回以 `HTTP/` 开头但未包含 `\r\n\r\n` 的数据后立即断连时，`close` 事件无条件结算 Promise；响应头缓冲上限（16 KB）仅在未收齐 `\r\n\r\n` 时触发，避免 407 / 502 携带大响应体（>16 KB）时被误判为 `not-proxy`。
+2. **异步切换与卸载并发竞态修复**：引入 `withInstallLock` 安装串行锁与 `disposed` 卸载标记；`installProxy`、`reconcileTunInner` 和 `proxy_on` 在每次 `await` 后二次校验状态，修复了「安装途中调用 `proxy_off` 被吞导致代理反而开启」「并发 `proxy_on` 重复安装泄漏 `dispose`」以及「安装中卸载残留代理」的问题。
+3. **固定端口（`port`）失败结果支持冷却重探**：配置了 `port` 时，若启动阶段代理未开，后续会在冷却期（1.5 秒）后或显式调用 `proxy_detect` 时自动重探恢复；`proxy_detect` 直接复用 `configuredProbe` 结果，不再重复探测两次。
+4. **全端口扫描跨语言与平台兼容**：Windows `netstat` 改用外部地址（`0.0.0.0:0` / `[::]:0` / `*:0`）匹配监听端口，彻底避开中文 Windows 下 GBK `侦听` 乱码问题；Linux 下当 `ss -ltn` 输出为空时自动回退到 `netstat -ltn`。
+5. **TUN 识别与状态细节**：从 `tunName` 中移除宽泛的 `tun\d*` 前缀匹配（通用 `tun*`/`utun*` 仅在命中 `198.18.0.0/15` 网段时识别），彻底修复 Linux OpenVPN `tun0`、内核 `tunl0`、裸 `tun` 与 Windows `Tunnel adapter Teredo` 误判导致永不装代理的老问题；`effective` 延后至 `active` 正式提交时赋值；`reconcileTun` 锁内发现 TUN 刚开启时同步更新 `tunState`。
+6. **文档同步**：更新 `README.md`、`README.en.md`、`docs/DETAIL.md`、`docs/TUN-AUTO.md` 中的探测冷却策略、`proxy_auto` 工具及 `autoTun` / `tunWatchMs` 配置说明，并将历史 `-autotun` 开发快照归档。
+
 ## 2.0.0 — 2026-12-01
 
 **大版本：TUN 模式自动切换，并修复三个会导致插件失效的缺陷。**
@@ -65,7 +78,11 @@
 61 项测试覆盖：六种 FlClash 模式适配矩阵、探测预算回归、CONNECT 判定、
 并发与 socket 泄漏、边界值、幂等性、主机安全不变量。
 
-## 2.1.1-autotun — 2026-12-01
+---
+
+## 历史开发快照（已合并进 2.0.0，仅作归档）
+
+### 2.1.1-autotun — 2026-12-01
 
 **修复探测预算耗尽后永久不再探测：代理后启动就再也找不到。**
 

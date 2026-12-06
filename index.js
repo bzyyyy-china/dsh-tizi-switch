@@ -113,7 +113,7 @@ function detectTun() {
   } catch {
     return undefined
   }
-  const tunName = /^(flclash|clash|mihomo|singtun|sing-box|tun\d*|meta[\s-]?tunnel|warp)/i
+  const tunName = /^(flclash|clash|mihomo|singtun|sing-box|meta[\s-]?tunnel|warp)/i
   for (const [name, addrs] of Object.entries(ifaces)) {
     if (!Array.isArray(addrs)) continue
     const ipv4 = addrs.find((a) => a.family === 'IPv4' && !a.internal)
@@ -249,6 +249,14 @@ export async function apply(ctx, rawConfig) {
   // The active installation: `undefined` while the switch is off. The disposer lives here because
   // turning the switch off must run it, and turning it on again installs a fresh policy.
   let active
+  let disposed = false
+  let installChain = Promise.resolve()
+
+  const withInstallLock = (fn) => {
+    const run = installChain.then(fn, fn)
+    installChain = run.catch(() => {})
+    return run
+  }
 
   // The health timer that drops the proxy when the client disappears. Registered as an effect so
   // unloading the plugin also stops the timer.
@@ -288,6 +296,8 @@ export async function apply(ctx, rawConfig) {
   let detected
   let detecting
   let configuredVerdict
+  let configuredProbing
+  let lastConfiguredProbeAt = 0
   let lastDetectionAt = 0
 
   // How many times detection has run in this process, exposed in the report so a user can confirm the
@@ -323,6 +333,7 @@ export async function apply(ctx, rawConfig) {
   // Unloading the plugin must not leave a proxy installed behind a disposed registration, nor a
   // timer probing a port nobody asked about any more.
   ctx.effect(() => () => {
+    disposed = true
     if (tunTimer !== undefined) { clearInterval(tunTimer); tunTimer = undefined }
     release()
   })
@@ -333,10 +344,11 @@ export async function apply(ctx, rawConfig) {
    * Install the app-layer proxy without going through the user-facing proxy_on tool, so the
    * auto-TUN reconciler can restore the proxy silently. Shares the exact same installation path.
    */
-  const installProxy = async (endpoint) => {
-    effective = endpoint
+  const installProxy = async (endpoint, expectedOverride) => {
+    if (disposed || manualOverride !== expectedOverride || active !== undefined) return undefined
     const proxyUrl = proxyUrlFor(endpoint)
     const proxyPackage = await importInstalled('@deepseek-ai/dsh-http-proxy', 'lib/index.js')
+    if (disposed || manualOverride !== expectedOverride || active !== undefined) return undefined
     const env = {
       get: (key) => {
         if (key === 'http_proxy' || key === 'HTTP_PROXY') return { value: proxyUrl }
@@ -345,6 +357,13 @@ export async function apply(ctx, rawConfig) {
       },
     }
     const dispose = await proxyPackage.installProxyFromEnvironment(env, () => {})
+    // Re-check after the async install: if the plugin unloaded or the user switched modes while
+    // `installProxyFromEnvironment` was awaiting, dispose immediately instead of leaking.
+    if (disposed || manualOverride !== expectedOverride || active !== undefined) {
+      void dispose().catch(() => {})
+      return undefined
+    }
+    effective = endpoint
     active = { proxyUrl, dispose }
     startHealthCheck()
     return proxyUrl
@@ -419,6 +438,7 @@ export async function apply(ctx, rawConfig) {
     //      because it re-probes only a cached port and honours its own cooldown, so retrying each
     //      tick does not turn into a port scan.
     const { endpoint } = await resolveEndpoint()
+    if (disposed || manualOverride !== undefined) return
     if (endpoint === undefined) {
       if (force || wasUp || tunState.action !== 'TUN 已关闭，但未探测到可用 HTTP 代理，保持直连') {
         tunState = { active: false, name: undefined, action: 'TUN 已关闭，但未探测到可用 HTTP 代理，保持直连' }
@@ -426,7 +446,16 @@ export async function apply(ctx, rawConfig) {
       return
     }
     try {
-      const url = await installProxy(endpoint)
+      const url = await withInstallLock(async () => {
+        if (disposed || manualOverride !== undefined || active !== undefined) return undefined
+        const nowTun = detectTun()
+        if (nowTun !== undefined) {
+          tunState = { active: true, name: nowTun.name, action: 'TUN 生效，保持直连（已释放应用层代理）' }
+          return undefined
+        }
+        return await installProxy(endpoint, undefined)
+      })
+      if (url === undefined) return
       resolvedBy = config.port !== undefined ? '配置指定' : `自动探测（${endpoint.source ?? '探测'}，随 TUN 自动恢复）`
       tunState = { active: false, name: undefined, action: `TUN 已关闭，已自动恢复代理 ${url}` }
     } catch {
@@ -458,8 +487,20 @@ export async function apply(ctx, rawConfig) {
    */
   const resolveEndpoint = async ({ refreshOnMiss = false } = {}) => {
     if (config.port !== undefined) {
-      if (configuredVerdict === undefined) {
-        configuredVerdict = await probeEndpoint(config.host, config.port, config.probeTimeoutMs)
+      if (configuredProbing !== undefined) {
+        configuredVerdict = await configuredProbing
+      } else {
+        const isUsable = configuredVerdict?.kind === 'http-proxy'
+        const cooled = Date.now() - lastConfiguredProbeAt >= RETRY_COOLDOWN_MS
+        if (configuredVerdict === undefined || refreshOnMiss || (!isUsable && cooled)) {
+          lastConfiguredProbeAt = Date.now()
+          configuredProbing = probeEndpoint(config.host, config.port, config.probeTimeoutMs)
+          try {
+            configuredVerdict = await configuredProbing
+          } finally {
+            configuredProbing = undefined
+          }
+        }
       }
       return {
         endpoint: configuredVerdict.kind === 'http-proxy'
@@ -584,7 +625,7 @@ export async function apply(ctx, rawConfig) {
           + `正常冷却 ${Math.round(RETRY_COOLDOWN_MS / 1000)} 秒`
           + `${consecutiveMisses >= MISSES_BEFORE_SLOWDOWN ? `，连续 ${consecutiveMisses} 次未找到已放缓至 ${Math.round(SLOW_RETRY_COOLDOWN_MS / 1000)} 秒（仍会重试）` : ''}，`
           + `${scanUsed ? '已用过一次全端口扫描' : '不做全端口扫描'}）`
-        : '已指定端口，不自动探测（调 proxy_detect 可查看本机实际可用端口）'
+        : '已指定端口，跳过全端口自动探测（未通时按冷却重探；调 proxy_detect 可检测该端口当前状态）'
       const tun = detectTun()
       const tunLine = config.autoTun
         ? `TUN 状态：${tun !== undefined ? `开启（${tun.name} ${tun.address}）` : '未开启'}\n`
@@ -613,21 +654,15 @@ export async function apply(ctx, rawConfig) {
       // wrong, so it must not simply parrot a stale miss back at them. `resolveEndpoint` is asked to
       // re-look when the cache holds no endpoint; its own cooldown and consecutive-miss budget still
       // govern how often that can actually hit the network.
-      const { detection } = await resolveEndpoint({ refreshOnMiss: true })
+      const { configuredProbe, detection } = await resolveEndpoint({ refreshOnMiss: true })
       if (detection === undefined) {
-        // A pinned port: the discovery result does not exist, so run one scoped to the report.
-        const probe = configuredVerdict ?? await probeEndpoint(config.host, config.port, config.probeTimeoutMs)
-        return `当前配置指定了端口 ${config.host}:${config.port}：${describeProbe(probe)}\n`
+        return `当前配置指定了端口 ${config.host}:${config.port}：${describeProbe(configuredProbe)}\n`
           + '自动探测没有启用。想改为自动探测，请从 profile 的 cordis.patch.yml 里删掉 port 一行。'
       }
       const lines = [`探测完成，用时 ${detection.durationMs} ms${detection.scanned ? '（含全端口扫描）' : ''}`]
       if (detection.endpoint !== undefined) {
         const source = detection.endpoint.source ?? '未知来源'
         lines.push(`可用 HTTP 代理：${detection.endpoint.host}:${detection.endpoint.port}（来源：${source}）`)
-        if (config.port !== undefined && config.port !== detection.endpoint.port) {
-          lines.push(`注意：配置里固定的是 ${config.host}:${config.port}，与探测结果不同；`
-            + '想改用探测结果，请从 profile 的 cordis.patch.yml 里删掉 port 一行。')
-        }
       } else {
         lines.push('没有找到可用的 HTTP 代理端口。')
       }
@@ -691,6 +726,9 @@ export async function apply(ctx, rawConfig) {
           + '调 proxy_off 改为强制直连，调 proxy_auto 交还自动管理）'
       }
       const { endpoint, configuredProbe, detection } = await resolveEndpoint()
+      if (disposed || manualOverride !== 'on') {
+        return '操作已取消（状态已变更）。'
+      }
       if (endpoint === undefined) {
         const lines = configuredProbe === undefined
           ? ['未启用：没有找到可用的本地 HTTP 代理端口，当前仍为直连。']
@@ -716,30 +754,25 @@ export async function apply(ctx, rawConfig) {
         }
         return lines.join('\n')
       }
-      effective = endpoint
-      resolvedBy = config.port !== undefined
-        ? '配置指定'
-        : `自动探测（${endpoint.source ?? '探测'}）`
       // The cached address is a hint, not a promise: the client may have been closed since load. A
       // dead port fails every request with ECONNREFUSED, which is the failure this plugin exists to
       // prevent, so the address is re-checked with one loopback connect before it is installed. This
       // is not a detection pass — it probes exactly one known port and never enumerates anything.
-      if (!await reachable()) {
+      if (!await probePort(endpoint.host, endpoint.port, config.probeTimeoutMs)) {
         return `未启用：探测到的 ${endpoint.host}:${endpoint.port} 现在没有响应，代理客户端可能已退出。`
           + '当前仍为直连。请先启动代理客户端再开启，或调 proxy_detect 查看当前可用端口。'
       }
-      const proxyUrl = proxyUrlFor(endpoint)
-      const proxyPackage = await importInstalled('@deepseek-ai/dsh-http-proxy', 'lib/index.js')
-      const env = {
-        get: (key) => {
-          if (key === 'http_proxy' || key === 'HTTP_PROXY') return { value: proxyUrl }
-          if (key === 'https_proxy' || key === 'HTTPS_PROXY') return { value: proxyUrl }
-          return undefined
-        },
+      const proxyUrl = await withInstallLock(async () => {
+        if (disposed || manualOverride !== 'on') return undefined
+        if (active !== undefined) return active.proxyUrl
+        return await installProxy(endpoint, 'on')
+      })
+      if (proxyUrl === undefined) {
+        return '操作已取消（状态已变更）。'
       }
-      const dispose = await proxyPackage.installProxyFromEnvironment(env, () => {})
-      active = { proxyUrl, dispose }
-      startHealthCheck()
+      resolvedBy = config.port !== undefined
+        ? '配置指定'
+        : `自动探测（${endpoint.source ?? '探测'}）`
       const origin = config.port !== undefined ? '配置指定' : `自动探测，来源：${endpoint.source ?? '探测'}`
       return `已启用代理：${proxyUrl}（${origin}）。从现在起本实例的请求走该代理，无需重启。`
         + `${tun === undefined ? '' : `已设为手动强制代理，TUN（${tun.name}）开启也保持启用；`}`

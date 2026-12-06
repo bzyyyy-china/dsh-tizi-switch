@@ -23,7 +23,7 @@ Clash Verge listens on 7897, v2rayN puts its HTTP inbound on 10809, sing-box on 
 2. **The Windows system proxy** — the address your client last published
 3. **Default ports of the common clients** — fifteen of them, from Clash to v2rayA
 
-**Detection runs once, when the plugin loads**, and the answer is cached for the life of the process. Turning the proxy on and off afterwards reuses it and never scans again: sweeping a machine's ports repeatedly is exactly the pattern endpoint security software treats as port scanning, and a proxy switcher has no business looking like that. `proxy_status` reports `N/3` — normally exactly `1/3`. Detection is capped at three runs per process, so repeatedly pressing "turn on the proxy" cannot turn it into a port sweeper.
+**Detection runs once, when the plugin loads**, and the answer is cached for the life of the process. Turning the proxy on and off afterwards reuses it and never scans again: sweeping a machine's ports repeatedly is exactly the pattern endpoint security software treats as port scanning, and a proxy switcher has no business looking like that. `proxy_status` reports the total detection count and current cooldown (1.5 s normally, slowing down to 60 s after 10 consecutive misses — still retrying without permanently disabling discovery), so repeatedly pressing "turn on the proxy" cannot turn it into a port sweeper.
 
 **The result lives in memory only; it never rewrites your configuration.** Saying "turn on the proxy" installs that endpoint directly, so you do not have to fill in a port.
 
@@ -60,13 +60,14 @@ The probe asks to CONNECT to `127.0.0.1:9`, a discard port with no listener, so 
 
 DSH accepts only `http://` and `https://` proxy URLs. When the only port found is SOCKS (v2rayN's 10808, v2rayA's 20171), the plugin says so and asks you to enable an HTTP or mixed inbound instead of pretending the switch worked.
 
-## Four tools
+## Five tools
 
 | Tool | What it does |
 |---|---|
-| `proxy_on` | Finds the local proxy port automatically; installs it when it answers, reports why when it does not, and leaves routing untouched on failure. |
-| `proxy_off` | Removes the proxy and returns to direct connections, effective immediately. |
-| `proxy_status` | Read-only: whether requests are proxied now, which port is in use, and whether it answers. |
+| `proxy_on` | Finds the local proxy port automatically; installs it when it answers (pinning manual proxy override), reports why when it does not, and leaves routing untouched on failure. |
+| `proxy_off` | Removes the proxy and returns to direct connections (pinning manual direct override), effective immediately. |
+| `proxy_auto` | Clears any manual override and returns routing control to automatic TUN reconciliation. |
+| `proxy_status` | Read-only: whether requests are proxied now, which port is in use, whether it answers, and TUN state. |
 | `proxy_detect` | Read-only: every proxy port found on this machine, and why each was accepted or rejected. |
 
 ## Automatic fallback
@@ -116,6 +117,8 @@ Even a pinned port is verified first: a dead port is refused and routing stays d
 | `healthCheckMs` | `3000` | Health poll interval for the enabled port; `0` disables it |
 | `scanListeningPorts` | `false` | Whether to sweep every listening port (may raise security-software alerts) |
 | `reportLimit` | `5` | How many ports `proxy_status` lists |
+| `autoTun` | `true` | Enable automatic TUN-mode switching (stay direct while TUN is up, restore proxy when down) |
+| `tunWatchMs` | `3000` | TUN adapter check interval in ms (local syscall only); `0` disables polling |
 
 ## Scope and limits
 
